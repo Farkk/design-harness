@@ -48,10 +48,12 @@ function collectFonts(root) {
 function locateLayer(root, edit) {
   const { path } = edit;
   let current = root;
-  for (const name of path) {
+  for (const part of path) {
     ensure('children' in current, 'Нет вложенных слоёв в ' + current.name);
-    const matches = current.children.filter(child => child.name === name);
-    ensure(matches.length === 1, 'Нужен уникальный путь: ' + path.join(' / '));
+    const { name, sourceId } = typeof part === 'string' ? { name: part } : part;
+    const matches = current.children.filter(child => child.name === name &&
+      (!sourceId || child.id === sourceId || child.id.endsWith(';' + sourceId)));
+    ensure(matches.length === 1, 'Нужен уникальный путь: ' + JSON.stringify(path));
     current = matches[0];
   }
   if (edit.props) ensure(current.type === 'INSTANCE', 'Ожидался инстанс: ' + current.name);
@@ -94,6 +96,19 @@ async function nestedComponent(layer, edit) {
   ensure(master && (master.id === edit.component || master.parent?.id === edit.component),
     'Изменился вложенный компонент ' + layer.name);
   return chooseComponent(edit, master);
+}
+
+function belongsTo(master, id) {
+  return !!master && !!id && (master.id === id ||
+    (master.parent?.type === 'COMPONENT_SET' && master.parent.id === id));
+}
+
+// Один образец на весь список и обе ширины, в том же вызове до записи.
+const references = new Map();
+async function referenceMaster(id) {
+  const sample = await figma.getNodeByIdAsync(id);
+  ensure(sample?.type === 'INSTANCE', 'Проверь инстанс-образец ' + id);
+  return sample.getMainComponentAsync();
 }
 
 const roots = new Set();
@@ -145,10 +160,19 @@ async function prepare(spec, parentSpec) {
   }
   if (spec.style) rememberFont(assets.get(spec.style).fontName);
   if (spec.type === 'INSTANCE') {
+    if (spec.referenceId) {
+      const id = spec.referenceId;
+      if (!references.has(id)) references.set(id, referenceMaster(id));
+      const expected = await references.get(id);
+      ensure(belongsTo(expected, spec.component),
+        'Компонент ' + spec.component + ' расходится с образцом ' + id +
+        ', мастер образца ' + (expected?.parent?.type === 'COMPONENT_SET' ? expected.parent.id : expected?.id));
+    }
     const current = item.target ? await item.target.getMainComponentAsync() : null;
-    if (item.target) ensure(current && (current.id === spec.component || current.parent?.id === spec.component),
-      'Инстанс связан с другим компонентом');
-    const selection = chooseComponent(spec, current);
+    const same = belongsTo(current, spec.component);
+    if (item.target) ensure(same || belongsTo(current, spec.replaceFrom),
+      'Инстанс связан с другим компонентом: ' + spec.id);
+    const selection = chooseComponent(spec, same ? current : null);
     item.master = selection.master;
     item.props = selection.props;
     collectFonts(item.master);
@@ -297,6 +321,17 @@ for (const { node, spec, master } of checks) {
     const props = node.componentProperties;
     for (const [key, value] of Object.entries(spec.props)) {
       ensure(props[key]?.value === value, 'Не применилось свойство ' + key);
+    }
+    if (spec.visibleText) {
+      const labels = node.findAllWithCriteria({ types: ['TEXT'] }).filter(text => {
+        for (let layer = text; layer && layer.id !== node.id; layer = layer.parent) {
+          if (!layer.visible) return false;
+        }
+        return true;
+      }).map(text => text.characters);
+      for (const text of spec.visibleText) {
+        ensure(labels.includes(text), 'Проверь видимую подпись в ' + node.id + ': ' + text);
+      }
     }
   }
   if (spec.style) ensure(node.textStyleId === spec.style, 'Стиль текста ' + spec.name);

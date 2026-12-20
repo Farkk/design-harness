@@ -6,6 +6,7 @@ export function localCatalog(index) {
   const data = Object.values(index.sources.base.data).flat();
   const raw = new Set(data.filter(row => row.modes && row.name === 'Primitives').map(row => row.id));
   for (const source of Object.values(index.sources)) {
+    if (source.kind === 'usage') continue;
     for (const [bucket, entries] of Object.entries(source.data)) {
       if (bucket.startsWith('rules/')) continue;
       for (const item of entries) {
@@ -38,6 +39,7 @@ export async function inspectLayout(roots) {
   const seen = new Set();
   const instances = [];
   const suspectFonts = new Map();
+  const families = new Set();
   const references = new Map();
   const counts = {};
   const examples = [];
@@ -95,14 +97,16 @@ export async function inspectLayout(roots) {
       for (const segment of segments) reference(segment.textStyleId, node, 'textStyle');
       if (!inherited && segments.some(s => !s.textStyleId)) report('rawText', node, 'mixed');
     }
-    if (node.hasMissingFont === true) {
+    if (node.hasMissingFont || typeof node.fontName?.family !== 'string') {
       for (const { fontName } of node.getStyledTextSegments(['fontName'])) {
         const { family, style } = fontName;
+        families.add(family);
+        if (!node.hasMissingFont) continue;
         const key = JSON.stringify([family, style]);
         if (!suspectFonts.has(key)) suspectFonts.set(key, { font: { family, style }, nodes: new Set() });
         suspectFonts.get(key).nodes.add(node);
       }
-    }
+    } else families.add(node.fontName.family);
     if (node.textAutoResize === 'TRUNCATE') report('truncation', node);
     if (!inherited && typeof node.fontSize === 'number' && headings.length < 8) {
       headings.push([node.id, node.fontSize, typeof node.fontWeight === 'number' ? node.fontWeight : null]);
@@ -246,7 +250,7 @@ export async function inspectLayout(roots) {
   }
   const reportData = {
     roots: roots.map(n => n.id), coverage, visited: seen.size, instances: instances.length,
-    counts, examples, frames, headings, limits: [...limits],
+    counts, examples, frames, headings, fonts: [...families], limits: [...limits],
     references: [...references.values()], modes: [...modes.values()]
   };
   // Длинные ID вложенных инстансов могут исчерпать лимит ответа раньше лимита слоёв.

@@ -37,10 +37,16 @@ async function runFigma(tools, { project, fileKey, sessionId, pageId, ids, plan,
 function compareCatalog(quality, catalog) {
   const { references, modes, ...summary } = quality;
   const known = new Set(catalog.ids);
+  const blocked = new Set(catalog.blocked);
   const raw = new Set(catalog.primitives);
   const issues = [];
+  const review = [];
   for (const [id, node, field] of references) {
-    if (!known.has(id)) issues.push(['outsideIndex', node, field, id]);
+    if (field === 'component' && catalog.alternatives?.[id]) {
+      review.push({ node, actual: id, ...catalog.alternatives[id] });
+    }
+    if (field === 'component' && blocked.has(id)) issues.push(['excludedComponent', node, id]);
+    else if (!known.has(id)) issues.push(['outsideIndex', node, field, id]);
     else if (field === 'color' && raw.has(id)) issues.push(['primitiveColor', node, id]);
   }
   const applied = [];
@@ -51,6 +57,7 @@ function compareCatalog(quality, catalog) {
   }
   return {
     ...summary, checkedRefs: references.length, modes: applied, revision: catalog.revision,
-    systemIssues: issues.length, systemExamples: issues.slice(0, 10)
+    systemIssues: issues.length, systemExamples: issues.slice(0, 10),
+    ...(review.length ? { componentReview: review.slice(0, 10) } : {})
   };
 }

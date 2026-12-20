@@ -8,7 +8,7 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
   };
   const selected = scope === 'all' ? Object.keys(names) : scope.split(',');
   if (!project || !sessionId || !/^[a-zA-Z0-9_-]+$/.test(fileKey ?? '') ||
-      selected.some(name => name !== 'base' && !Object.hasOwn(names, name))) {
+      selected.some(name => !['base', 'usage'].includes(name) && !Object.hasOwn(names, name))) {
     throw new Error('Проверь проект, ключ, сессию и разделы индекса');
   }
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
@@ -21,17 +21,27 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
   }
 
   const plan = await local({ command: 'plan' });
+  const refresh = selected.includes('usage') || scope === 'all';
+  const usageOnly = scope === 'usage';
+  if (usageOnly && !plan.known.base) throw new Error('Сначала выполни индексацию файла');
+  if (selected.includes('usage') && !plan.references.screens.length) throw new Error('Укажи эталоны');
   const usage = { calls: 0, codeBytes: 0, responseBytes: 0 };
   const bytes = text => encodeURIComponent(text).replace(/%[0-9A-F]{2}/g, '_').length;
-  async function inspect(kind, page, withBase = false) {
-    const prior = plan.known[page?.id ?? 'base'];
+  function unpack({ pool, data }) {
+    return data.map(([shape, ...values]) => Object.fromEntries(pool[shape].map((key, i) =>
+      key.startsWith('*') ? [key.slice(1), pool[values[i]]] : [key, values[i]])));
+  }
+  async function inspect(kind, page, withBase = false, screens) {
+    const prior = plan.known[screens ? 'usage:' + page.id : page?.id ?? 'base'];
     const known = !force && prior?.kind === kind ? { ...prior.hashes } : {};
     if (withBase) Object.assign(known, plan.known.base.hashes);
     const changes = {};
     let version;
     while (true) {
-      const request = { kind, page, known, withBase };
-      const code = 'const request = ' + JSON.stringify(request) + ';\n' + plan.reader;
+      const request = screens ? { page, known, screens, exclude: plan.references.exclude }
+        : { kind, page, known, withBase };
+      const code = 'const request = ' + JSON.stringify(request) + ';\n' +
+        (screens ? plan.usageReader : plan.reader);
       usage.calls++;
       usage.codeBytes += bytes(code);
       const response = await tools.mcp__codex_apps__figma_use_figma({
@@ -54,7 +64,7 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
       if (version && signature !== version) throw new Error('Данные изменились во время чтения ' + kind);
       version = signature;
       for (const [key, rows] of Object.entries(part.changes)) {
-        changes[key] = rows;
+        changes[key] = screens && !Array.isArray(rows) ? unpack(rows) : rows;
         known[key] = part.hashes[key];
       }
       if (Object.entries(part.hashes).every(([key, hash]) => known[key] === hash)) {
@@ -69,12 +79,13 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
   const canCombine = !force && plan.known.base && !Object.keys(plan.pages).length;
   const first = canCombine && Object.values(plan.known).find(source =>
     source.page && selected.includes(source.kind));
-  const base = first ? await inspect(first.kind, first.page, true) : await inspect('base');
+  const base = usageOnly ? { pages: plan.pagesKnown } :
+    first ? await inspect(first.kind, first.page, true) : await inspect('base');
   const pages = base.pages;
   if (!Array.isArray(pages) || !pages.length) throw new Error('Не получен список страниц');
   delete base.pages;
   const active = { base: 'base' };
-  const updates = { base };
+  const updates = usageOnly ? {} : { base };
   if (first) {
     const extra = { hashes: {}, changes: {} };
     for (const field of ['hashes', 'changes']) {
@@ -89,7 +100,7 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
     }
   }
   const mapped = {};
-  for (const [kind, ids] of Object.entries(plan.pages)) {
+  for (const [kind, ids] of Object.entries(usageOnly ? {} : plan.pages)) {
     if (!Object.hasOwn(names, kind) || !Array.isArray(ids)) throw new Error('Проверь карту страниц');
     for (const id of ids) {
       if (mapped[id] || !pages.some(page => page.id === id)) {
@@ -99,7 +110,12 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
     }
   }
   const tasks = [];
-  for (const page of pages) {
+  if (usageOnly) {
+    for (const [id, source] of Object.entries(plan.known)) {
+      if (source.kind !== 'usage') active[id] = source.kind;
+    }
+  }
+  for (const page of usageOnly ? [] : pages) {
     const name = page.name.replace(/^[^\p{L}\p{N}]+/u, '').trim();
     const auto = Object.keys(names).find(kind => names[kind].test(name));
     const kind = mapped[page.id] ?? auto ?? plan.known[page.id]?.kind;
@@ -108,13 +124,31 @@ async function sync(tools, { project, fileKey, sessionId, scope = 'all', force =
     if (updates[page.id] && first.kind !== kind) delete updates[page.id];
     if (selected.includes(kind) && !updates[page.id]) tasks.push({ page, kind });
   }
-  const results = await Promise.allSettled(tasks.map(({ page, kind }) => inspect(kind, page)));
+  if (refresh) {
+    const grouped = new Map();
+    for (const screen of plan.references.screens) {
+      const page = pages.find(p => p.id === screen.pageId);
+      if (!page) throw new Error('Проверь страницу эталона ' + screen.id);
+      const key = 'usage:' + page.id;
+      active[key] = 'usage';
+      if (!grouped.has(key)) grouped.set(key, { key, kind: 'usage', page, screens: [] });
+      grouped.get(key).screens.push(screen.id);
+    }
+    tasks.push(...grouped.values());
+  } else {
+    for (const [id, source] of Object.entries(plan.known)) {
+      if (source.kind === 'usage' && pages.some(p => id === 'usage:' + p.id)) active[id] = 'usage';
+    }
+  }
+  const results = await Promise.allSettled(tasks.map(({ page, kind, screens }) =>
+    inspect(kind, page, false, screens)));
   for (const [i, result] of results.entries()) {
     if (result.status === 'rejected') throw result.reason;
-    updates[tasks[i].page.id] = result.value;
+    updates[tasks[i].key ?? tasks[i].page.id] = result.value;
   }
 
-  const delta = { fileKey, revision: plan.revision, active, updates, pages };
+  const delta = { fileKey, revision: plan.revision, active, updates, pages, usageOnly,
+    references: refresh ? plan.references : undefined };
   const id = plan.transaction;
   const path = plan.directory.replaceAll('\\', '/') + '/' + id + '.delta.json';
   if (/[\r\n]/.test(path)) throw new Error('Некорректный путь к проекту');

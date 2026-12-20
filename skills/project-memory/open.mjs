@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,6 +35,11 @@ function openProject(folder, requested) {
       created.push(file);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  if (mode === 'figma') {
+    for (const name of readdirSync(join(folder, 'figma'))) {
+      if (/^[\w-]+\.(references|preferences)\.json$/.test(name)) files.push('figma/' + name);
     }
   }
   return { folder, mode, defaultMode, journal, files, created };

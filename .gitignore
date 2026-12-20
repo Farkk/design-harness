@@ -5,6 +5,15 @@
 !/README.md
 !/roles/
 !/skills/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/design-html/
+!/.agents/skills/design-figma/
+/.agents/skills/design-*/*
+!/.agents/skills/design-html/SKILL.md
+!/.agents/skills/design-figma/SKILL.md
 
 # Локальные файлы операционной системы и редакторов.
 .DS_Store

@@ -56,6 +56,9 @@ function component(node) {
     data.properties = node.componentPropertyDefinitions;
   }
   if (request.kind !== 'icons') {
+    const parents = [];
+    for (let p = node.parent; p && p.type !== 'PAGE'; p = p.parent) parents.push(p.id);
+    if (parents.length) data.parents = parents;
     const sample = node.type === 'COMPONENT_SET' ? node.defaultVariant : node;
     if (sample) {
       data.example = pick(sample, ['id', 'width', 'height', 'layoutMode', 'boundVariables']);
@@ -95,44 +98,4 @@ if (request.kind !== 'base' && samePage) {
   }
 }
 
-function byteLength(text) {
-  let bytes = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0);
-    if (code < 128) bytes++;
-    else if (code < 2048) bytes += 2;
-    else if (code < 65536) bytes += 3;
-    else bytes += 4;
-  }
-  return bytes;
-}
-
-// Сначала учитываем объём служебных данных, затем укладываем отличия в лимит MCP.
-const pending = [];
-function include(key, rows) {
-  const json = JSON.stringify(rows);
-  const size = byteLength(json) + key.length + 4;
-  if (size > 40000 && rows.length > 1) {
-    const half = Math.floor(rows.length / 2);
-    include(key + 'a', rows.slice(0, half));
-    include(key + 'b', rows.slice(half));
-    return;
-  }
-  const hash = fingerprint(json);
-  result.hashes[key] = hash;
-  if (request.known[key] !== hash) pending.push({ key, rows, size });
-}
-for (const [key, rows] of Object.entries(groups)) {
-  if (!key.startsWith('rules/')) rows.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  include(key, rows);
-}
-if (!pending.length && Object.keys(request.known).length === Object.keys(result.hashes).length) {
-  return { pages: result.pages, unchanged: true };
-}
-let remaining = 62000 - byteLength(JSON.stringify(result));
-for (const group of pending) {
-  if (group.size > remaining) continue;
-  result.changes[group.key] = group.rows;
-  remaining -= group.size;
-}
-return result;
+return pack(groups, request.known, result);

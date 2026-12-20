@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { relatedComponents } from '../figma-design-system/related.mjs';
 import { inspectLayout, responseBytes } from '../figma-validator/audit.mjs';
 
 function requireValue(test, message) {
@@ -15,11 +16,11 @@ const properties = {
   FRAME: ['direction', 'align', 'justify', 'gap', 'paddingX', 'paddingY', 'radius',
     'children', 'fill', 'paintStyle', 'effect', 'modes', 'source'],
   TEXT: ['text', 'style', 'fill', 'paintStyle'],
-  INSTANCE: ['component', 'props', 'overrides']
+  INSTANCE: ['component', 'props', 'overrides', 'referenceId', 'replaceFrom', 'visibleText']
 };
 
 // В запрос попадают только адреса выбранных ресурсов и значения свойств.
-export function compile(index, plan, action = 'check') {
+export function compile(index, plan, action = 'check', active) {
   requireValue(['check', 'apply'].includes(action), 'Выбери check или apply');
   checkKeys(plan, ['fileKey', 'pageId', 'nodes']);
   requireValue(plan.fileKey === index.fileKey, 'План относится к другому файлу Figma');
@@ -29,13 +30,14 @@ export function compile(index, plan, action = 'check') {
 
   const catalog = [];
   for (const [sourceId, source] of Object.entries(index.sources)) {
+    if (source.kind === 'usage') continue;
     for (const [bucket, items] of Object.entries(source.data)) {
       const kind = bucket.split('/')[0];
       for (const item of items) catalog.push({ sourceId, kind, item });
     }
   }
   const resources = new Map();
-  function resolve(kinds, ref, expected) {
+  function resolve(kinds, ref, expected, previous = false) {
     requireValue(typeof ref === 'string' && ref, 'Нужно имя или ID ресурса');
     const matches = catalog.filter(({ kind, item }) =>
       kinds.includes(kind) && (item.id === ref || item.name === ref) &&
@@ -43,12 +45,34 @@ export function compile(index, plan, action = 'check') {
     requireValue(matches.length === 1, 'Нужен один ресурс ' + ref + ', найдено: ' + matches.length);
     const { sourceId, kind, item } = matches[0];
     const { id, name, variableCollectionId } = item;
+    requireValue(previous || !active?.blocked.has(id), 'Компонент исключён из проекта: ' + name);
     resources.set(id, { id, name, sourceId, kind, type: item.type ?? item.resolvedType, variableCollectionId });
     return item;
   }
 
+  const instanceKinds = ['components', 'patterns', 'icons'];
+  function checkSource(node, master) {
+    if ('referenceId' in node) {
+      requireValue(typeof node.referenceId === 'string' && node.referenceId.trim(),
+        'Укажи ID инстанса-образца');
+    }
+    if ('replaceFrom' in node) {
+      requireValue(node.id && node.parentId, 'replaceFrom допустим только при правке инстанса по ID');
+      const previous = resolve(instanceKinds, node.replaceFrom, undefined, true);
+      requireValue(node.replaceFrom === previous.id && previous.id !== master.id,
+        'Для replaceFrom нужен ID прежнего компонента');
+    }
+    if ((node.id && !node.replaceFrom) || node.referenceId || node.component === master.id) return;
+    const kind = resources.get(master.id).kind;
+    if (kind === 'icons') return;
+    const related = relatedComponents(catalog.filter(row => row.kind === kind).map(row => row.item), master);
+    requireValue(!related.length, 'Сверь с макетом и укажи referenceId или ID компонента: ' +
+      [master, ...related].slice(0, 6).map(item => item.name + ' (' + item.id + ')').join(', '));
+  }
+
   function instance(node) {
-    const master = resolve(['components', 'patterns', 'icons'], node.component);
+    const master = resolve(instanceKinds, node.component);
+    if (!node.path) checkSource(node, master);
     node.component = master.id;
     const props = {};
     for (const [label, value] of Object.entries(node.props ?? {})) {
@@ -69,11 +93,21 @@ export function compile(index, plan, action = 'check') {
         ? resolve(['icons', 'components', 'patterns'], value, 'COMPONENT').id : value;
     }
     node.props = props;
+    if ('visibleText' in node) {
+      requireValue(Array.isArray(node.visibleText) && node.visibleText.length &&
+        node.visibleText.every(text => typeof text === 'string' && text.trim()),
+        'Укажи ожидаемые видимые подписи');
+    }
     for (const override of node.overrides ?? []) {
       checkKeys(override, ['path', 'text', 'stroke', 'fill', 'component', 'props']);
-      requireValue(Array.isArray(override.path) && override.path.length &&
-        override.path.every(part => typeof part === 'string' && part),
-        'Укажи путь до вложенного слоя');
+      requireValue(Array.isArray(override.path) && override.path.length, 'Укажи путь до вложенного слоя');
+      for (const part of override.path) {
+        if (typeof part === 'string' && part) continue;
+        requireValue(part && typeof part.name === 'string' && part.name &&
+          typeof part.sourceId === 'string' && /^\d+:\d+$/.test(part.sourceId),
+          'Для повторяющегося слоя нужны имя и ID в мастере');
+        checkKeys(part, ['name','sourceId']);
+      }
       const changes = ['text', 'stroke', 'fill', 'props'].filter(key => key in override);
       requireValue(changes.length === 1, 'Укажи одно изменение вложенного слоя');
       const field = changes[0];
@@ -89,6 +123,11 @@ export function compile(index, plan, action = 'check') {
 
   function prepare(node, parent) {
     requireValue(Object.hasOwn(properties, node.type), 'Неизвестный тип узла ' + node.type);
+    if (node.type === 'INSTANCE' && 'use' in node) {
+      requireValue(active && !('component' in node || 'referenceId' in node),
+        'Для use нужен рабочий каталог. Убери component и referenceId');
+      active.resolve(node);
+    }
     const fields = ['name', 'type', 'width', 'height', ...properties[node.type]];
     if (!parent) fields.push('id', 'parentId');
     checkKeys(node, fields);
