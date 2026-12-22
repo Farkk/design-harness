@@ -28,15 +28,15 @@ async function runFigma(tools, { project, fileKey, sessionId, pageId, ids, plan,
     return { error: raw?.slice(0, 500), verifyBeforeRetry: true };
   }
   if (result.quality?.references) {
-    result.quality = compareCatalog(result.quality, job.catalog);
+    result.quality = compareCatalog(result.quality, job.catalog, result.localComponents);
   }
   const bytes = text => encodeURIComponent(text).replace(/%[0-9A-F]{2}/g, '_').length;
   return { ...result, usage: { calls: 1, codeBytes: bytes(job.code), responseBytes: bytes(raw) } };
 }
 
-function compareCatalog(quality, catalog) {
+function compareCatalog(quality, catalog, localComponents = []) {
   const { references, modes, ...summary } = quality;
-  const known = new Set(catalog.ids);
+  const known = new Set([...catalog.ids, ...localComponents.map(component => component.id)]);
   const blocked = new Set(catalog.blocked);
   const raw = new Set(catalog.primitives);
   const issues = [];

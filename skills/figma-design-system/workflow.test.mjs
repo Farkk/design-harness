@@ -262,6 +262,41 @@ test('Одинаковые ссылки в слоте различаются п�
   await assert.rejects(apply(),/уникальный путь/);
 });
 
+test('Пункт меню проходит проверку только внутри инстанса в варианте Link', async () => {
+  const page = { id: '1:1', name: 'Draft', type: 'PAGE', children: [] };
+  const library = { id: '1:2', type: 'PAGE' };
+  const buttons = { id: '2:1', name: 'Button', type: 'COMPONENT_SET', parent: library };
+  const master = { id: '2:2', type: 'COMPONENT', parent: buttons, variantProperties: { Style: 'Link' } };
+  const label = { id: '3:3', type: 'TEXT', characters: 'Услуги', visible: true,
+    getStyledTextSegments: () => [{ fontName: { family: 'Sample', style: 'Regular' } }] };
+  const header = { id: '3:1', name: 'Menu', type: 'FRAME', parent: page, visible: true,
+    width: 400, height: 80, findAllWithCriteria: () => [label] };
+  const link = { id: '3:2', type: 'INSTANCE', parent: header, visible: true,
+    children: [label], getMainComponentAsync: () => master };
+  label.parent = link;
+  header.children = [link];
+  page.children = [header];
+  const index = { fileKey: 'Sample', pages: [{ id: page.id, name: page.name }], sources: {
+    [library.id]: { data: { 'components/0': [{ id: buttons.id, name: buttons.name, type: buttons.type,
+      properties: { Style: { type: 'VARIANT', variantOptions: ['Link', 'Solid'] } } }] } }
+  } };
+  const figma = { setCurrentPageAsync() {}, loadFontAsync() {},
+    getNodeByIdAsync: id => [page, buttons, header].find(node => node.id === id) };
+  const item = { text: 'Услуги', component: buttons.id, variant: { Style: 'Link' } };
+  const plan = { fileKey: index.fileKey, pageId: page.id, nodes: [{ type: 'FRAME', name: header.name,
+    id: header.id, parentId: page.id, visibleText: [item] }] };
+  const apply = () => new AsyncFunction('figma', compile(index, plan, 'apply').code)(figma);
+
+  await apply();
+  master.variantProperties.Style = 'Solid';
+  await assert.rejects(apply(), /нужного компонента и варианта/);
+  label.parent = header;
+  header.children = [label];
+  await assert.rejects(apply(), /нужного компонента и варианта/);
+  item.variant.Style = 'Unknown';
+  assert.throws(() => compile(index, plan), /Нет варианта для видимой подписи/);
+});
+
 test('При похожих именах для вставки нужен образец или проверенный ID', () => {
   const index = {
     fileKey: 'Sample', pages: [{ id: '1:2', name: 'Draft' }],
@@ -282,6 +317,105 @@ test('При похожих именах для вставки нужен обр
   assert.doesNotThrow(() => compile(index, plan));
   node.replaceFrom = '2:2';
   assert.throws(() => compile(index, plan), /правке/);
+});
+
+test('Один локальный мастер обслуживает шесть карточек с независимыми текстовыми свойствами', async () => {
+  let nextId = 0;
+  const fontName = { family: 'Sample', style: 'Regular' };
+  function shape(type, extra = {}) {
+    return {
+      id: type + ':' + nextId++, type, visible: true, x: 0, y: 0, width: 100, height: 24,
+      paddingLeft: 0, paddingRight: 0, layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'FIXED',
+      children: [], appendChild(child) { this.children.push(child); child.parent = this; },
+      resize(width, height) { Object.assign(this, { width, height }); },
+      findAllWithCriteria({ types }) {
+        return this.children.flatMap(child => [...(types.includes(child.type) ? [child] : []),
+          ...child.findAllWithCriteria({ types })]);
+      },
+      async setTextStyleIdAsync(id) { this.textStyleId = id; },
+      async setFillStyleIdAsync(id) { this.fillStyleId = id; },
+      ...extra
+    };
+  }
+  const page = shape('PAGE', { name: 'Draft' });
+  const styles = [{ id: 's:1', name: 'Body', type: 'TEXT', fontName },
+    { id: 's:2', name: 'Ink', type: 'PAINT' }];
+  const index = { fileKey: 'Sample', pages: [{ id: page.id, name: page.name }],
+    sources: { base: { data: { 'styles/0': styles } } } };
+  const figma = {
+    getNodeByIdAsync: () => page, setCurrentPageAsync() {}, loadFontAsync() {},
+    getStyleByIdAsync: id => styles.find(style => style.id === id),
+    createAutoLayout: layoutMode => shape('FRAME', { layoutMode }),
+    createText: () => shape('TEXT', { fontName, characters: '' }),
+    createComponent() {
+      const definitions = {};
+      return shape('COMPONENT', {
+        addComponentProperty(name, type, defaultValue) {
+          assert.equal(type, 'TEXT');
+          const key = name + '#' + Object.keys(definitions).length;
+          definitions[key] = { type, value: defaultValue };
+          return key;
+        },
+        createInstance() {
+          const main = this;
+          const instance = shape('INSTANCE', {
+            getMainComponentAsync: async () => main,
+            componentProperties: structuredClone(definitions),
+            setProperties(props) {
+              for (const [key, value] of Object.entries(props)) this.componentProperties[key].value = value;
+            }
+          });
+          Object.defineProperty(instance, 'children', { get() {
+            function inherit(layer, parent) {
+              const copy = { ...layer, parent };
+              const key = layer.componentPropertyReferences?.characters;
+              if (key) copy.characters = instance.componentProperties[key].value;
+              copy.children = layer.children.map(child => inherit(child, copy));
+              return copy;
+            }
+            return main.children.map(layer => inherit(layer, instance));
+          } });
+          return instance;
+        }
+      });
+    }
+  };
+  const field = name => ({ type: 'TEXT', name, text: name, property: name, style: 'Body', paintStyle: 'Ink' });
+  const definition = { key: 'branch', name: 'Карточка филиала', width: 320,
+    decision: { search: 'Эталон и индекс проверены', permission: 'Журнал: локальный мастер согласован' },
+    children: [{ type: 'FRAME', name: 'Данные', children: [field('Адрес'), field('Расписание')] }] };
+  const cards = Array.from({ length: 6 }, (_, index) => ({
+    type: 'INSTANCE', name: 'Филиал ' + index, localComponent: definition.key,
+    props: { Адрес: 'Адрес ' + index, Расписание: 'Часы ' + index },
+    visibleText: ['Адрес ' + index, 'Часы ' + index]
+  }));
+  const plan = { fileKey: index.fileKey, pageId: page.id, localComponents: [definition],
+    nodes: [{ type: 'FRAME', name: 'Филиалы', width: 360, children: cards }] };
+  const run = action => new AsyncFunction('figma', compile(index, plan, action).code)(figma);
+
+  const missingApproval = structuredClone(plan);
+  delete missingApproval.localComponents[0].decision.permission;
+  assert.throws(() => compile(index, missingApproval), /основание/);
+  const unknownOverride = structuredClone(plan);
+  unknownOverride.nodes[0].children[0].props['Опечатка'] = '';
+  assert.throws(() => compile(index, unknownOverride), /свойство/);
+  assert.equal((await run('check')).ready, true);
+  assert.equal(page.children.length, 0);
+
+  const result = await run('apply');
+  const [master, section] = page.children;
+  assert.equal(master.type, 'COMPONENT');
+  assert.equal(result.localComponents[0].id, master.id);
+  assert.equal(section.children.length, 6);
+  const existingText = master.children[0].children.reverse();
+  assert.equal(existingText[0].name, 'Расписание');
+  for (const [index, instance] of section.children.entries()) {
+    assert.equal(await instance.getMainComponentAsync(), master);
+    assert.deepEqual(instance.findAllWithCriteria({ types: ['TEXT'] }).map(layer => layer.characters),
+      ['Часы ' + index, 'Адрес ' + index]);
+  }
+  await assert.rejects(run('apply'), /существующий слой/);
+  assert.equal(page.children.length, 2);
 });
 
 test('Замена сверяет образец и прежний набор до записи и допускает повтор', async () => {

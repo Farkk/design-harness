@@ -14,15 +14,15 @@ function checkKeys(object, fields) {
 
 const properties = {
   FRAME: ['direction', 'align', 'justify', 'gap', 'paddingX', 'paddingY', 'radius',
-    'children', 'fill', 'paintStyle', 'effect', 'modes', 'source'],
+    'children', 'fill', 'paintStyle', 'effect', 'modes', 'source', 'visibleText'],
   TEXT: ['text', 'style', 'fill', 'paintStyle'],
-  INSTANCE: ['component', 'props', 'overrides', 'referenceId', 'replaceFrom', 'visibleText']
+  INSTANCE: ['component', 'localComponent', 'props', 'overrides', 'referenceId', 'replaceFrom', 'visibleText']
 };
 
 // В запрос попадают только адреса выбранных ресурсов и значения свойств.
 export function compile(index, plan, action = 'check', active) {
   requireValue(['check', 'apply'].includes(action), 'Выбери check или apply');
-  checkKeys(plan, ['fileKey', 'pageId', 'nodes']);
+  checkKeys(plan, ['fileKey', 'pageId', 'nodes', 'localComponents']);
   requireValue(plan.fileKey === index.fileKey, 'План относится к другому файлу Figma');
   const page = index.pages.find(item => item.id === plan.pageId);
   requireValue(page, 'Нет такой страницы в индексе');
@@ -51,6 +51,8 @@ export function compile(index, plan, action = 'check', active) {
   }
 
   const instanceKinds = ['components', 'patterns', 'icons'];
+  const localFields = new Map();
+  const usedLocal = new Set();
   function checkSource(node, master) {
     if ('referenceId' in node) {
       requireValue(typeof node.referenceId === 'string' && node.referenceId.trim(),
@@ -93,11 +95,6 @@ export function compile(index, plan, action = 'check', active) {
         ? resolve(['icons', 'components', 'patterns'], value, 'COMPONENT').id : value;
     }
     node.props = props;
-    if ('visibleText' in node) {
-      requireValue(Array.isArray(node.visibleText) && node.visibleText.length &&
-        node.visibleText.every(text => typeof text === 'string' && text.trim()),
-        'Укажи ожидаемые видимые подписи');
-    }
     for (const override of node.overrides ?? []) {
       checkKeys(override, ['path', 'text', 'stroke', 'fill', 'component', 'props']);
       requireValue(Array.isArray(override.path) && override.path.length, 'Укажи путь до вложенного слоя');
@@ -121,15 +118,34 @@ export function compile(index, plan, action = 'check', active) {
     }
   }
 
-  function prepare(node, parent) {
+  function prepareVisibleText(entries) {
+    requireValue(Array.isArray(entries) && entries.length, 'Укажи ожидаемые видимые подписи');
+    return entries.map(entry => {
+      if (typeof entry === 'string' && entry.trim()) return entry;
+      requireValue(entry && typeof entry.text === 'string' && entry.text.trim(), 'Укажи видимую подпись');
+      checkKeys(entry, ['text', 'component', 'variant']);
+      const master = resolve(instanceKinds, entry.component);
+      const variant = entry.variant ?? {};
+      requireValue(typeof variant === 'object' && !Array.isArray(variant), 'Укажи свойства варианта');
+      for (const [key, value] of Object.entries(variant)) {
+        const definition = master.properties?.[key];
+        requireValue(definition?.type === 'VARIANT' && definition.variantOptions.includes(value),
+          'Нет варианта для видимой подписи: ' + key + '=' + value);
+      }
+      return { text: entry.text, component: master.id, variant };
+    });
+  }
+
+  function prepare(node, parent, fieldsOfMaster) {
     requireValue(Object.hasOwn(properties, node.type), 'Неизвестный тип узла ' + node.type);
     if (node.type === 'INSTANCE' && 'use' in node) {
-      requireValue(active && !('component' in node || 'referenceId' in node),
-        'Для use нужен рабочий каталог. Убери component и referenceId');
+      requireValue(active && !('component' in node || 'referenceId' in node || 'localComponent' in node),
+        'Для use нужен рабочий каталог. Убери component, referenceId и localComponent');
       active.resolve(node);
     }
     const fields = ['name', 'type', 'width', 'height', ...properties[node.type]];
     if (!parent) fields.push('id', 'parentId');
+    if (fieldsOfMaster && node.type === 'TEXT') fields.push('property');
     checkKeys(node, fields);
     requireValue(typeof node.name === 'string' && node.name.trim(), 'Укажи название слоя');
     if ('id' in node || 'parentId' in node) {
@@ -152,7 +168,19 @@ export function compile(index, plan, action = 'check', active) {
       requireValue(node.type === 'FRAME' && Number.isFinite(node.width),
         'Начни макет с фрейма заданной ширины');
     }
-    if (node.type === 'INSTANCE') instance(node);
+    if ('localComponent' in node) {
+      const defaults = localFields.get(node.localComponent);
+      requireValue(defaults && !fieldsOfMaster &&
+        !['component', 'referenceId', 'replaceFrom', 'id', 'overrides'].some(key => key in node),
+      'localComponent требует ключ нового мастера и используется только для нового инстанса в макете');
+      node.props ??= {};
+      requireValue(typeof node.props === 'object' && !Array.isArray(node.props), 'Укажи объект props');
+      for (const [name, value] of Object.entries(node.props)) {
+        requireValue(defaults.has(name) && typeof value === 'string', 'Неизвестное или нетекстовое свойство: ' + name);
+      }
+      usedLocal.add(node.localComponent);
+    } else if (node.type === 'INSTANCE') instance(node);
+    if ('visibleText' in node) node.visibleText = prepareVisibleText(node.visibleText);
     if ('source' in node) {
       checkKeys(node.source, ['id', 'parentId', 'name']);
       requireValue(!node.id && !node.children && ['id', 'parentId', 'name'].every(
@@ -163,6 +191,12 @@ export function compile(index, plan, action = 'check', active) {
       if (!node.id || 'text' in node) requireValue(typeof node.text === 'string', 'Укажи текст');
       if (!node.id) requireValue(node.style && (node.fill || node.paintStyle), 'Нужны стиль и цвет текста');
       if ('style' in node) node.style = resolve(['styles'], node.style, 'TEXT').id;
+      if ('property' in node) {
+        const name = node.property;
+        requireValue(typeof name === 'string' && name.trim() && name === name.trim() &&
+          !name.includes('#') && !fieldsOfMaster.has(name), 'Укажи уникальное имя текстового свойства: ' + name);
+        fieldsOfMaster.add(name);
+      }
     }
     if (node.type === 'FRAME' && node.justify === 'SPACE_BETWEEN') {
       requireValue(!node.gap, 'Выбери SPACE_BETWEEN или фиксированный интервал');
@@ -187,13 +221,34 @@ export function compile(index, plan, action = 'check', active) {
     }
     if ('children' in node) {
       requireValue(!node.id && Array.isArray(node.children), 'Добавляй слои в существующий фрейм через parentId');
-      for (const child of node.children) prepare(child, node);
+      for (const child of node.children) prepare(child, node, fieldsOfMaster);
     }
   }
 
+  const definitions = plan.localComponents ?? [];
+  requireValue(Array.isArray(definitions), 'localComponents должен быть массивом');
+  const names = new Set();
+  const localComponents = definitions.map(definition => {
+    const { key, decision, ...body } = structuredClone(definition);
+    requireValue(typeof key === 'string' && /^[a-zA-Z0-9_-]+$/.test(key) && !localFields.has(key),
+      'Укажи уникальный ключ локального компонента');
+    requireValue(decision && ['search', 'permission'].every(field =>
+      typeof decision[field] === 'string' && decision[field].trim()),
+    'Зафиксируй проверку аналогов и основание для создания мастера: ' + key);
+    checkKeys(decision, ['search', 'permission']);
+    requireValue(!names.has(body.name) && !['type', 'id', 'parentId', 'source'].some(field => field in body) &&
+      Array.isArray(body.children) && body.children.length, 'Нужен новый отдельный мастер: ' + key);
+    names.add(body.name);
+    const spec = { ...body, type: 'FRAME', direction: body.direction ?? 'VERTICAL' };
+    const fields = new Set();
+    prepare(spec, undefined, fields);
+    localFields.set(key, fields);
+    return { key, spec };
+  });
   const nodes = structuredClone(plan.nodes);
   for (const node of nodes) prepare(node);
-  const request = { page, nodes, apply: action === 'apply', resources: [...resources.values()] };
+  for (const { key } of localComponents) requireValue(usedLocal.has(key), 'Добавь экземпляры мастера: ' + key);
+  const request = { page, nodes, localComponents, apply: action === 'apply', resources: [...resources.values()] };
   const script = readFileSync(new URL('./render.js', import.meta.url), 'utf8');
   const audit = request.apply ? [responseBytes, inspectLayout].join('\n') : '';
   const code = 'const request = ' + JSON.stringify(request) + ';\n' + audit + '\n' + script;

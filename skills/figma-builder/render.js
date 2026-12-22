@@ -103,6 +103,39 @@ function belongsTo(master, id) {
     (master.parent?.type === 'COMPONENT_SET' && master.parent.id === id));
 }
 
+async function checkVisibleText(container, expected) {
+  const labels = container.findAllWithCriteria({ types: ['TEXT'] }).filter(text => {
+    for (let layer = text; layer; layer = layer.parent) {
+      if (!layer.visible || layer.opacity === 0) return false;
+      if (layer.id === container.id) return true;
+    }
+    return false;
+  });
+  const masters = new Map();
+  for (const entry of expected) {
+    const text = typeof entry === 'string' ? entry : entry.text;
+    const matches = labels.filter(label => label.characters === text);
+    ensure(matches.length, 'Проверь видимую подпись в ' + container.id + ': ' + text);
+    if (typeof entry === 'string') continue;
+    for (const label of matches) {
+      let linked = false;
+      for (let parent = label.parent; parent; parent = parent.parent) {
+        if (parent.type === 'INSTANCE') {
+          if (!masters.has(parent.id)) masters.set(parent.id, parent.getMainComponentAsync());
+          const master = await masters.get(parent.id);
+          if (belongsTo(master, entry.component) && Object.entries(entry.variant)
+            .every(([key, value]) => master.variantProperties?.[key] === value)) {
+            linked = true;
+            break;
+          }
+        }
+        if (parent.id === container.id) break;
+      }
+      ensure(linked, 'Подпись должна быть в инстансе нужного компонента и варианта в ' + container.id + ': ' + text);
+    }
+  }
+}
+
 // Один образец на весь список и обе ширины, в том же вызове до записи.
 const references = new Map();
 async function referenceMaster(id) {
@@ -159,7 +192,7 @@ async function prepare(spec, parentSpec) {
     collectFonts(source);
   }
   if (spec.style) rememberFont(assets.get(spec.style).fontName);
-  if (spec.type === 'INSTANCE') {
+  if (spec.type === 'INSTANCE' && !spec.localComponent) {
     if (spec.referenceId) {
       const id = spec.referenceId;
       if (!references.has(id)) references.set(id, referenceMaster(id));
@@ -190,6 +223,9 @@ async function prepare(spec, parentSpec) {
   return item;
 }
 
+const definitions = await Promise.all(request.localComponents.map(async ({ key, spec }) => ({
+  key, item: await prepare(spec)
+})));
 const work = await Promise.all(request.nodes.map(node => prepare(node)));
 await Promise.all([...fonts.values()].map(font => figma.loadFontAsync(font)));
 if (!request.apply) {
@@ -199,6 +235,7 @@ if (!request.apply) {
 const createdNodeIds = [];
 const mutated = new Set();
 const checks = [];
+const localMasters = new Map();
 let cursor = page.children.reduce((x, child) => Math.max(x, child.x + child.width + 160), 160);
 
 function size(node, spec, parent) {
@@ -232,14 +269,18 @@ const bindings = {
   gap: ['itemSpacing'], paddingX: ['paddingLeft', 'paddingRight'], paddingY: ['paddingTop', 'paddingBottom'],
   radius: ['topLeftRadius', 'topRightRadius', 'bottomLeftRadius', 'bottomRightRadius']
 };
-async function render(item, parent) {
-  const { spec, target, master } = item;
+async function render(item, parent, definition) {
+  const { spec, target } = item;
+  const local = localMasters.get(spec.localComponent);
+  const master = local?.node ?? item.master;
+  const props = local ? Object.fromEntries(Object.entries(spec.props).map(([name, value]) =>
+    [ensure(local.keys.get(name), 'Не создано текстовое свойство: ' + name), value])) : item.props;
   let node = target;
   if (!node) {
     if (item.source) {
       node = item.source.clone();
     } else if (spec.type === 'FRAME') {
-      node = figma.createAutoLayout(spec.direction ?? 'VERTICAL');
+      node = definition && parent === page ? definition.node : figma.createAutoLayout(spec.direction ?? 'VERTICAL');
       node.fills = [];
       node.clipsContent = false;
     } else if (spec.type === 'TEXT') {
@@ -267,9 +308,16 @@ async function render(item, parent) {
   } else if (spec.type === 'TEXT') {
     if (spec.style) await node.setTextStyleIdAsync(spec.style);
     if (spec.text !== undefined) node.characters = spec.text;
+    if (spec.property) {
+      const { node: component, keys } = definition;
+      const key = component.addComponentProperty(spec.property, 'TEXT', spec.text);
+      node.componentPropertyReferences = { ...node.componentPropertyReferences, characters: key };
+      ensure(node.componentPropertyReferences?.characters === key, 'Привязка свойства ' + spec.property);
+      keys.set(spec.property, key);
+    }
   } else {
     if (target && (await node.getMainComponentAsync())?.id !== master.id) node.swapComponent(master);
-    if (Object.keys(item.props).length) node.setProperties(item.props);
+    if (Object.keys(props).length) node.setProperties(props);
     for (const edit of spec.overrides ?? []) {
       const layer = locateLayer(node, edit);
       if (edit.props) {
@@ -301,39 +349,34 @@ async function render(item, parent) {
     node.fills = [figma.variables.setBoundVariableForPaint(paint, 'color', variable)];
   }
   size(node, spec, parent);
-  for (const child of item.children) await render(child, node);
+  for (const child of item.children) await render(child, node, definition);
   if (!target && parent.type === 'PAGE') {
     node.x = cursor;
     node.y = 160;
     cursor += node.width + 160;
   }
-  checks.push({ node, spec, master });
+  checks.push({ node, spec, master, expectedProps: local ? props : spec.props });
   return node;
 }
 
+for (const { key, item } of definitions) {
+  const definition = { node: figma.createComponent(), keys: new Map() };
+  await render(item, page, definition);
+  localMasters.set(key, definition);
+}
 const output = [];
 for (const item of work) output.push(await render(item, item.parent));
 const overflow = [];
-for (const { node, spec, master } of checks) {
+for (const { node, spec, master, expectedProps } of checks) {
   ensure(node.width > 0 && node.height > 0, 'Пустой слой ' + node.name);
   if (master) {
     ensure((await node.getMainComponentAsync())?.id === master.id, 'Сменилась связь с компонентом');
     const props = node.componentProperties;
-    for (const [key, value] of Object.entries(spec.props)) {
+    for (const [key, value] of Object.entries(expectedProps)) {
       ensure(props[key]?.value === value, 'Не применилось свойство ' + key);
     }
-    if (spec.visibleText) {
-      const labels = node.findAllWithCriteria({ types: ['TEXT'] }).filter(text => {
-        for (let layer = text; layer && layer.id !== node.id; layer = layer.parent) {
-          if (!layer.visible) return false;
-        }
-        return true;
-      }).map(text => text.characters);
-      for (const text of spec.visibleText) {
-        ensure(labels.includes(text), 'Проверь видимую подпись в ' + node.id + ': ' + text);
-      }
-    }
   }
+  if (spec.visibleText) await checkVisibleText(node, spec.visibleText);
   if (spec.style) ensure(node.textStyleId === spec.style, 'Стиль текста ' + spec.name);
   if (spec.direction) ensure(node.layoutMode === spec.direction, 'Направление ' + spec.name);
   for (const [field, sizing] of [['width', 'layoutSizingHorizontal'], ['height', 'layoutSizingVertical']]) {
@@ -350,7 +393,7 @@ for (const { node, spec, master } of checks) {
     if (spec[key]) for (const field of fields) ensure(node.boundVariables?.[field]?.id === spec[key], field);
   }
   const parent = node.parent;
-  if (parent?.type === 'FRAME' && (node.x < -1 || node.y < -1 ||
+  if (['FRAME', 'COMPONENT'].includes(parent?.type) && (node.x < -1 || node.y < -1 ||
       node.x + node.width > parent.width + 1 || node.y + node.height > parent.height + 1)) overflow.push(node.id);
 }
 // Для правки захватываем соседей, пропускаем уже охваченные вложенные фреймы.
@@ -376,6 +419,9 @@ try {
 const result = {
   createdNodeIds, mutatedNodeIds: [...mutated], overflow, resources: assets.size,
   quality,
+  ...(localMasters.size ? { localComponents: [...localMasters].map(([key, { node, keys }]) => ({
+    key, id: node.id, properties: Object.fromEntries(keys)
+  })) } : {}),
   roots: output.map(n => ({ id: n.id, name: n.name, width: n.width, height: n.height }))
 };
 if (responseBytes(result) > 60000) result.quality = { limits: ['response'] };
